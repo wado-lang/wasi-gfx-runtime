@@ -270,6 +270,7 @@ impl<'a> webgpu::HostGpuDevice for WasiWebGpuCtx<'a> {
         let queue = Queue {
             queue: Arc::clone(&device.queue),
             error_handler: Arc::clone(&device.error_handler),
+            lost: device.lost.clone(),
         };
         Ok(self.table.push(queue)?)
     }
@@ -309,6 +310,7 @@ impl<'a> webgpu::HostGpuDevice for WasiWebGpuCtx<'a> {
         let device = self.table.get(&device)?;
         let device_id = *device.device_id();
         let error_handler = Arc::clone(&device.error_handler);
+        let lost = device.lost.clone();
         let descriptor = descriptor.to_core(self.table);
 
         let size = descriptor.size;
@@ -330,6 +332,7 @@ impl<'a> webgpu::HostGpuDevice for WasiWebGpuCtx<'a> {
             usage,
             map_state,
             error_handler,
+            lost,
         };
 
         Ok(self.table.push(buffer)?)
@@ -1184,9 +1187,11 @@ impl<T: Send> webgpu::HostGpuQueueWithStore<T> for crate::HasWasiWebGpuCtx {
         accessor: &Accessor<T, Self>,
         queue: Resource<webgpu::GpuQueue>,
     ) -> wasmtime::Result<()> {
-        let receiver = accessor.with(|mut access| -> wasmtime::Result<_> {
+        let (receiver, lost) = accessor.with(|mut access| -> wasmtime::Result<_> {
             let ctx = access.get();
-            let queue_id = **ctx.table.get(&queue)?.queue;
+            let queue = ctx.table.get(&queue)?;
+            let queue_id = **queue.queue;
+            let lost = queue.lost.clone();
             let (sender, receiver) = oneshot::channel();
             ctx.instance.queue_on_submitted_work_done(
                 queue_id,
@@ -1195,9 +1200,12 @@ impl<T: Send> webgpu::HostGpuQueueWithStore<T> for crate::HasWasiWebGpuCtx {
                 }),
             );
             ctx.request_poll();
-            Ok(receiver)
+            Ok((receiver, lost))
         })?;
-        receiver.await?;
+        // A lost device completes its outstanding work: https://www.w3.org/TR/webgpu/#lose-the-device
+        if let Some(done) = lost.unless_lost(receiver).await {
+            done?;
+        }
 
         Ok(())
     }
@@ -2867,6 +2875,7 @@ impl<T: Send> webgpu::HostGpuBufferWithStore<T> for crate::HasWasiWebGpuCtx {
                     "map mode must contain exactly one of READ or WRITE".to_string(),
                 )));
             };
+            let lost = buffer.lost.clone();
             let (sender, receiver) = oneshot::channel();
             let op = wgpu_core::resource::BufferMapOperation {
                 host: mode,
@@ -2883,13 +2892,15 @@ impl<T: Send> webgpu::HostGpuBufferWithStore<T> for crate::HasWasiWebGpuCtx {
                 buffer.map_state = webgpu::GpuBufferMapState::Pending;
                 ctx.request_poll();
             }
-            Ok(Ok((receiver, pending)))
+            Ok(Ok((receiver, pending, lost)))
         })?;
-        let (receiver, pending) = match receiver {
+        let (receiver, pending, lost) = match receiver {
             Ok(receiver) => receiver,
             Err(e) => return Ok(Err(e)),
         };
-        let result = receiver.await;
+        let result = lost.unless_lost(receiver).await.unwrap_or(Ok(Err(
+            wgpu_core::resource::BufferAccessError::Device(wgpu_core::device::DeviceError::Lost),
+        )));
 
         accessor.with(|mut access| -> wasmtime::Result<_> {
             let ctx = access.get();
@@ -3682,6 +3693,7 @@ mod tests {
                 usage: wgpu_types::BufferUsages::MAP_WRITE,
                 map_state: webgpu::GpuBufferMapState::Unmapped,
                 error_handler: Arc::new(ErrorHandler::default()),
+                lost: DeviceLost::new().1,
             })
             .unwrap();
         let options = Default::default();
@@ -3793,6 +3805,7 @@ mod tests {
             usage,
             map_state: webgpu::GpuBufferMapState::Mapped,
             error_handler: Arc::new(ErrorHandler::default()),
+            lost: DeviceLost::new().1,
         }
     }
 
@@ -3934,6 +3947,7 @@ mod tests {
                 usage,
                 map_state,
                 error_handler: Arc::clone(error_handler),
+                lost: DeviceLost::new().1,
             })
             .unwrap()
             .rep()
@@ -4126,6 +4140,41 @@ mod tests {
         );
     }
 
+    #[test]
+    fn map_async_aborts_when_the_device_is_lost_before_its_callback_fires() {
+        let (instance, device, _queue) = noop_device();
+        // Never polls, so only the loss can settle the map.
+        let mut store = map_async_store(&instance, false);
+        let buffer = push_buffer(
+            &mut store,
+            device,
+            &Arc::new(ErrorHandler::default()),
+            wgpu_types::BufferUsages::MAP_READ,
+            false,
+        );
+        let (on_lost, lost) = DeviceLost::new();
+        store
+            .data_mut()
+            .table
+            .get_mut::<Buffer>(&Resource::new_borrow(buffer))
+            .unwrap()
+            .lost = lost;
+
+        let result = futures::executor::block_on(store.run_concurrent(async |accessor| {
+            let (result, ()) = futures::join!(
+                map_async(accessor, buffer, webgpu::GpuMapMode::READ),
+                async { on_lost(wgpu_types::DeviceLostReason::Unknown, String::new()) },
+            );
+            result
+        }))
+        .unwrap();
+        assert_map_async_error(result, webgpu::MapAsyncErrorKind::AbortError);
+        assert_eq!(
+            map_state(&mut store, buffer),
+            webgpu::GpuBufferMapState::Unmapped
+        );
+    }
+
     fn assert_mapped_range_error<T: std::fmt::Debug>(
         result: Result<T, webgpu::GetMappedRangeError>,
         kind: webgpu::GetMappedRangeErrorKind,
@@ -4257,6 +4306,7 @@ mod tests {
             .push(Queue {
                 queue: Arc::new(Owned::new(&instance, queue)),
                 error_handler: Arc::clone(&error_handler),
+                lost: DeviceLost::new().1,
             })
             .unwrap();
         let options = Default::default();
@@ -4301,6 +4351,7 @@ mod tests {
                 usage: wgpu_types::BufferUsages::COPY_DST,
                 map_state: webgpu::GpuBufferMapState::Unmapped,
                 error_handler: Arc::new(ErrorHandler::default()),
+                lost: DeviceLost::new().1,
             })
             .unwrap();
         let error_handler = Arc::new(ErrorHandler::default());
@@ -4308,6 +4359,7 @@ mod tests {
             .push(Queue {
                 queue: Arc::new(Owned::new(&instance, queue)),
                 error_handler: Arc::clone(&error_handler),
+                lost: DeviceLost::new().1,
             })
             .unwrap();
         let options = Default::default();
@@ -4357,12 +4409,14 @@ mod tests {
                 usage: wgpu_types::BufferUsages::COPY_DST,
                 map_state: webgpu::GpuBufferMapState::Unmapped,
                 error_handler: Arc::new(ErrorHandler::default()),
+                lost: DeviceLost::new().1,
             })
             .unwrap();
         let queue = table
             .push(Queue {
                 queue: Arc::new(Owned::new(&instance, queue)),
                 error_handler: Arc::new(ErrorHandler::default()),
+                lost: DeviceLost::new().1,
             })
             .unwrap();
         let options = Default::default();

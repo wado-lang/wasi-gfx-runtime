@@ -97,6 +97,7 @@ pub struct Buffer {
     pub(crate) usage: wgpu_types::BufferUsages,
     pub(crate) map_state: webgpu::GpuBufferMapState,
     pub(crate) error_handler: Arc<ErrorHandler>,
+    pub(crate) lost: DeviceLost,
 }
 
 // references to adapter are also saved in device.
@@ -156,6 +157,7 @@ pub struct Queue {
     // references to queue are also saved in device.
     pub(crate) queue: Arc<Owned<wgpu_core::id::QueueId>>,
     pub(crate) error_handler: Arc<ErrorHandler>,
+    pub(crate) lost: DeviceLost,
 }
 
 pub struct CommandEncoder {
@@ -248,6 +250,19 @@ impl DeviceLost {
         match self.0.clone().await {
             Ok(info) => info,
             Err(_) => std::future::pending().await,
+        }
+    }
+
+    /// What `callback` resolves to, or `None` once the device is lost first. A lost device's callbacks may never fire: when wgpu fails to wait on the device's fence, it returns before collecting them, on every poll after.
+    pub(crate) async fn unless_lost<T>(
+        &self,
+        callback: impl std::future::Future<Output = T>,
+    ) -> Option<T> {
+        let lost = std::pin::pin!(self.wait());
+        let callback = std::pin::pin!(callback);
+        match futures::future::select(callback, lost).await {
+            futures::future::Either::Left((value, _)) => Some(value),
+            futures::future::Either::Right(_) => None,
         }
     }
 }
