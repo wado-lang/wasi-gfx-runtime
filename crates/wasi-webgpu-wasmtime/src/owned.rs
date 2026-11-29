@@ -11,7 +11,9 @@ pub struct Owned<I: Release> {
 }
 
 impl<I: Release> Owned<I> {
-    pub(crate) fn new(instance: &Arc<Global>, id: I) -> Self {
+    /// Takes ownership of `id`, which `instance` created, so an embedder can
+    /// hand the guest an object it made itself, such as an adapter it chose.
+    pub fn new(instance: &Arc<Global>, id: I) -> Self {
         Self {
             id,
             instance: Arc::clone(instance),
