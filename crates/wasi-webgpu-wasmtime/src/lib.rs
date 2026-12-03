@@ -9,7 +9,10 @@
 
 use std::sync::Arc;
 
-use wasmtime::component::HasData;
+use wasmtime::component::{HasData, Resource, WasmList};
+use wasmtime::StoreContextMut;
+
+use crate::trait_impls::WriteTarget;
 
 // ToCore trait used for resources, records, and variants.
 // Into trait used for enums and flags, since they never need table access.
@@ -53,6 +56,9 @@ const PREFERRED_CANVAS_FORMAT: wasi::webgpu::webgpu::GpuTextureFormat =
     not(target_os = "ios"),
 ))]
 pub(crate) type Backend = wgpu_core::api::Gl;
+
+/// The interface `bindgen!` serves, as the linker names it.
+const WEBGPU_INTERFACE: &str = "wasi:webgpu/webgpu@0.3.0-rc.2";
 
 wasmtime::component::bindgen!({
     world: "wasi:webgpu/imports",
@@ -101,7 +107,38 @@ where
     T: WasiWebGpuCtxView,
 {
     wasi::webgpu::webgpu::add_to_linker::<_, HasWasiWebGpuCtx>(l, T::webgpu_ctx)?;
+    write_buffer_in_place(l)?;
     Ok(())
+}
+
+/// Replaces the bindings' `write-buffer-with-copy`, which lifts `data` into a
+/// `Vec` first, with one that hands wgpu the guest's bytes where they lie. wgpu
+/// copies them into its staging buffer either way, so this drops one full copy
+/// of every write.
+fn write_buffer_in_place<T>(l: &mut wasmtime::component::Linker<T>) -> wasmtime::Result<()>
+where
+    T: WasiWebGpuCtxView,
+{
+    type Params = (
+        Resource<wasi::webgpu::webgpu::GpuQueue>,
+        Resource<wasi::webgpu::webgpu::GpuBuffer>,
+        wasi::webgpu::webgpu::GpuSize64,
+        WasmList<u8>,
+        Option<wasi::webgpu::webgpu::GpuSize64>,
+        Option<wasi::webgpu::webgpu::GpuSize64>,
+    );
+    l.allow_shadowing(true);
+    let shadowed = l.instance(WEBGPU_INTERFACE)?.func_wrap(
+        "[method]gpu-queue.write-buffer-with-copy",
+        |mut store: StoreContextMut<'_, T>,
+         (queue, buffer, buffer_offset, data, data_offset, size): Params| {
+            let target = WriteTarget::of(&store.data_mut().webgpu_ctx(), &queue, &buffer)?;
+            let written = target.write(buffer_offset, data.as_le_slice(&store), data_offset, size);
+            Ok((written,))
+        },
+    );
+    l.allow_shadowing(false);
+    shadowed
 }
 
 /// returns a struct of references.

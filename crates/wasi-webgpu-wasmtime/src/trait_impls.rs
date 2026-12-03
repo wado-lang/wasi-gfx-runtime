@@ -1093,52 +1093,8 @@ impl<'a> webgpu::HostGpuQueue for WasiWebGpuCtx<'a> {
         data_offset: Option<webgpu::GpuSize64>,
         size: Option<webgpu::GpuSize64>,
     ) -> wasmtime::Result<Result<(), webgpu::WriteBufferError>> {
-        let buffer_id = *self.table.get(&buffer)?.buffer_id;
-        let queue = self.table.get(&queue)?;
-        // https://www.w3.org/TR/webgpu/#dom-gpuqueue-writebuffer
-        // From the spec:
-        // > 4. If any of the following conditions are unsatisfied, throw an OperationError and return.
-        // >  - contentsSize ≥ 0.
-        // >  - dataOffset + contentsSize ≤ dataSize.
-        // >  - contentsSize, converted to bytes, is a multiple of 4 bytes.
-        // `data_offset` and `size` come from the guest, so they are converted and sliced with checked operations instead of panicking.
-        let operation_error = |message: String| {
-            Ok(Err(webgpu::WriteBufferError {
-                kind: webgpu::WriteBufferErrorKind::OperationError,
-                message,
-            }))
-        };
-        let contents = usize::try_from(data_offset.unwrap_or(0))
-            .ok()
-            .and_then(|start| data.get(start..))
-            .and_then(|rest| match size {
-                None => Some(rest),
-                Some(size) => rest.get(..usize::try_from(size).ok()?),
-            });
-        let Some(data) = contents else {
-            let data_offset = data_offset.unwrap_or(0);
-            return operation_error(match size {
-                Some(size) => format!(
-                    "data-offset {data_offset} + size {size} is out of range for data of length {}",
-                    data.len()
-                ),
-                None => format!(
-                    "data-offset {data_offset} is out of range for data of length {}",
-                    data.len()
-                ),
-            });
-        };
-        if data.len() % 4 != 0 {
-            return operation_error(format!(
-                "write size {} is not a multiple of 4 bytes",
-                data.len()
-            ));
-        }
-        let result =
-            self.instance
-                .queue_write_buffer(**queue.queue, buffer_id, buffer_offset, data);
-        queue.error_handler.handle_possible_error(result.err());
-        Ok(Ok(()))
+        let target = WriteTarget::of(self, &queue, &buffer)?;
+        Ok(target.write(buffer_offset, &data, data_offset, size))
     }
 
     fn write_texture_with_copy(
@@ -3569,6 +3525,85 @@ fn dynamic_offsets(
             },
         }
     })
+}
+
+/// What `write-buffer-with-copy` writes to, held apart from the resource table
+/// so that the data can be read in place from the caller's memory.
+pub(crate) struct WriteTarget {
+    instance: Arc<wgpu_core::global::Global>,
+    queue: wgpu_core::id::QueueId,
+    buffer: wgpu_core::id::BufferId,
+    error_handler: Arc<ErrorHandler>,
+}
+
+impl WriteTarget {
+    pub(crate) fn of(
+        ctx: &WasiWebGpuCtx<'_>,
+        queue: &Resource<webgpu::GpuQueue>,
+        buffer: &Resource<webgpu::GpuBuffer>,
+    ) -> wasmtime::Result<Self> {
+        let buffer = *ctx.table.get(buffer)?.buffer_id;
+        let queue = ctx.table.get(queue)?;
+        Ok(Self {
+            instance: Arc::clone(ctx.instance),
+            queue: **queue.queue,
+            buffer,
+            error_handler: Arc::clone(&queue.error_handler),
+        })
+    }
+
+    pub(crate) fn write(
+        &self,
+        buffer_offset: webgpu::GpuSize64,
+        data: &[u8],
+        data_offset: Option<webgpu::GpuSize64>,
+        size: Option<webgpu::GpuSize64>,
+    ) -> Result<(), webgpu::WriteBufferError> {
+        // https://www.w3.org/TR/webgpu/#dom-gpuqueue-writebuffer
+        // From the spec:
+        // > 4. If any of the following conditions are unsatisfied, throw an OperationError and return.
+        // >  - contentsSize ≥ 0.
+        // >  - dataOffset + contentsSize ≤ dataSize.
+        // >  - contentsSize, converted to bytes, is a multiple of 4 bytes.
+        // `data_offset` and `size` come from the guest, so they are converted and sliced with checked operations instead of panicking.
+        let operation_error = |message: String| {
+            Err(webgpu::WriteBufferError {
+                kind: webgpu::WriteBufferErrorKind::OperationError,
+                message,
+            })
+        };
+        let contents = usize::try_from(data_offset.unwrap_or(0))
+            .ok()
+            .and_then(|start| data.get(start..))
+            .and_then(|rest| match size {
+                None => Some(rest),
+                Some(size) => rest.get(..usize::try_from(size).ok()?),
+            });
+        let Some(contents) = contents else {
+            let data_offset = data_offset.unwrap_or(0);
+            return operation_error(match size {
+                Some(size) => format!(
+                    "data-offset {data_offset} + size {size} is out of range for data of length {}",
+                    data.len()
+                ),
+                None => format!(
+                    "data-offset {data_offset} is out of range for data of length {}",
+                    data.len()
+                ),
+            });
+        };
+        if contents.len() % 4 != 0 {
+            return operation_error(format!(
+                "write size {} is not a multiple of 4 bytes",
+                contents.len()
+            ));
+        }
+        let result =
+            self.instance
+                .queue_write_buffer(self.queue, self.buffer, buffer_offset, contents);
+        self.error_handler.handle_possible_error(result.err());
+        Ok(())
+    }
 }
 
 #[cfg(test)]
